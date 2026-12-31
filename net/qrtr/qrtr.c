@@ -952,8 +952,14 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 			}
 		}
 
-		if (sock_queue_rcv_skb(&ipc->sk, skb))
+		errcode = sock_queue_rcv_skb(&ipc->sk, skb);
+		if (errcode) {
+			pr_warn_ratelimited("qrtr: rx drop src=%u:%u dst=%u err=%d confirm=%u\n",
+					    cb->src_node, cb->src_port,
+					    cb->dst_port, errcode, cb->confirm_rx);
+			qrtr_port_put(ipc);
 			goto err;
+		}
 
 		/**
 		 * Force wakeup for all packets except for sensors and blacklisted services
