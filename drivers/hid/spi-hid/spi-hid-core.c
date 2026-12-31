@@ -54,6 +54,7 @@
 #include "spi-hid_trace.h"
 
 #define SPI_HID_MAX_RESET_ATTEMPTS 3
+#define SPI_HID_INPUT_BUFFERS 16
 
 /*
  * Sleep power mode when runtime-suspended or system-suspended:
@@ -240,6 +241,32 @@ static void spi_hid_finish_input_locked(struct spi_hid *shid, bool schedule_err)
 	queue_work(system_highpri_wq, &shid->irq_enable_work);
 }
 
+static void spi_hid_flush_input_work(struct spi_hid *shid)
+{
+	flush_work(&shid->irq_enable_work);
+	flush_work(&shid->report_work);
+}
+
+/* The caller has masked the IRQ for a power or reset transition. */
+static void spi_hid_drain_input(struct spi_hid *shid)
+{
+	unsigned long flags;
+
+	if (!wait_event_timeout(shid->input_done_wait,
+				!spi_hid_input_busy(shid),
+				msecs_to_jiffies(500))) {
+		/*
+		 * SPI still owns the transfer. Only its completion can release
+		 * the buffer and balance the handler's IRQ disable.
+		 */
+		spin_lock_irqsave(&shid->input_lock, flags);
+		shid->discard_input = shid->input_in_flight;
+		spin_unlock_irqrestore(&shid->input_lock, flags);
+		dev_warn(&shid->spi->dev, "Timed out draining input\n");
+	}
+	spi_hid_flush_input_work(shid);
+}
+
 static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 {
 	struct spi_transfer transfer;
@@ -263,6 +290,8 @@ static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 				msecs_to_jiffies(500))) {
 		dev_err(&shid->spi->dev,
 			"timed out waiting for in-flight input before output\n");
+		enable_irq(shid->spi->irq);
+		return -ETIMEDOUT;
 	}
 
 	/*
@@ -328,12 +357,20 @@ static int spi_hid_power_down(struct spi_hid *shid)
 
 static struct hid_device *spi_hid_disconnect_hid(struct spi_hid *shid)
 {
-	struct hid_device *hid = shid->hid;
+	struct hid_device *hid;
+	unsigned long flags;
 
+	spin_lock_irqsave(&shid->input_lock, flags);
+	hid = shid->hid;
 	if (hid)
 		pm_runtime_get_noresume(&shid->spi->dev);
 	shid->hid = NULL;
 	shid->ready = false;
+	list_splice_tail_init(&shid->pending_reports, &shid->free_reports);
+	spin_unlock_irqrestore(&shid->input_lock, flags);
+
+	/* Finish any delivery already using this HID before destruction. */
+	flush_work(&shid->report_work);
 	sysfs_notify(&shid->spi->dev.kobj, NULL, "ready");
 
 	return hid;
@@ -344,18 +381,14 @@ static void spi_hid_stop_hid(struct spi_hid *shid)
 	struct hid_device *hid;
 
 	hid = spi_hid_disconnect_hid(shid);
-	if (hid) {
-		cancel_work_sync(&shid->create_device_work);
-		cancel_work_sync(&shid->refresh_device_work);
+	if (hid)
 		hid_destroy_device(hid);
-	}
 }
 
 static int spi_hid_error_handler(struct spi_hid *shid)
 {
 	struct device *dev = &shid->spi->dev;
 	struct hid_device *hid = NULL;
-	unsigned long flags;
 	int ret = 0;
 
 	mutex_lock(&shid->power_lock);
@@ -371,13 +404,7 @@ static int spi_hid_error_handler(struct spi_hid *shid)
 		shid->irq_enabled = false;
 	}
 
-	if (!wait_event_timeout(shid->input_done_wait,
-				!spi_hid_input_busy(shid),
-				msecs_to_jiffies(500))) {
-		dev_warn(dev, "%s: timed out draining in-flight input\n",
-			 __func__);
-	}
-	flush_work(&shid->irq_enable_work);
+	spi_hid_drain_input(shid);
 
 	shid->output_aborted = true;
 	complete_all(&shid->output_done);
@@ -422,12 +449,6 @@ static int spi_hid_error_handler(struct spi_hid *shid)
 	}
 
 	shid->power_state = SPI_HID_POWER_MODE_OFF;
-	spin_lock_irqsave(&shid->input_lock, flags);
-	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
-	shid->input_transfer_pending = 0;
-	shid->input_in_flight = false;
-	wake_up_all(&shid->input_done_wait);
-	spin_unlock_irqrestore(&shid->input_lock, flags);
 	mutex_unlock(&shid->power_lock);
 
 	/*
@@ -546,63 +567,87 @@ static void spi_hid_reset_work(struct work_struct *work)
 	}
 }
 
-static int spi_hid_input_report_handler(struct spi_hid *shid,
-		struct spi_hid_input_buf *buf)
+/* Called with input_lock held after a complete DATA transfer. */
+static void spi_hid_queue_report(struct spi_hid *shid,
+				 struct spi_hid_input_buf *buf)
 {
+	struct list_head *available = &shid->free_reports;
 	struct device *dev = &shid->spi->dev;
-	struct spi_hid_input_report r;
-	int ret;
-
-	dev_dbg(dev, "Input Report Handler\n");
 
 	trace_spi_hid_input_report_handler(shid);
 
-	if (!shid->ready) {
-		dev_err(dev, "discarding input report, not ready!\n");
-		return 0;
+	if (!shid->ready || shid->refresh_in_progress || !shid->hid)
+		return;
+
+	buf->irq_time = shid->perf_mode ? shid->interrupt_time_stamps[0] : 0;
+	list_add_tail(&buf->node, &shid->pending_reports);
+
+	/* Reserve the next RX buffer without touching a report in delivery. */
+	if (list_empty(available)) {
+		available = &shid->pending_reports;
+		dev_warn_ratelimited(dev, "Input queue full, dropping oldest report\n");
 	}
+	shid->input = list_first_entry(available, struct spi_hid_input_buf, node);
+	list_del(&shid->input->node);
+	queue_work(system_highpri_wq, &shid->report_work);
+}
 
-	if (shid->refresh_in_progress) {
-		dev_err(dev, "discarding input report, refresh in progress!\n");
-		return 0;
+static void spi_hid_report_work(struct work_struct *work)
+{
+	struct spi_hid *shid = container_of(work, struct spi_hid, report_work);
+	struct device *dev = &shid->spi->dev;
+	struct spi_hid_input_report r;
+	struct spi_hid_input_buf *buf;
+	struct hid_device *hid;
+	struct latency_instance *latency;
+	unsigned long flags;
+	bool heat_map;
+	int ret;
+
+	spin_lock_irqsave(&shid->input_lock, flags);
+	while (!list_empty(&shid->pending_reports)) {
+		buf = list_first_entry(&shid->pending_reports,
+				       struct spi_hid_input_buf, node);
+		list_del(&buf->node);
+		hid = shid->hid;
+		spi_hid_input_report_prepare(buf, &r);
+		heat_map = r.content_id == SPI_HID_RIGHT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID ||
+			   r.content_id == SPI_HID_LEFT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID;
+		if (buf->irq_time && shid->perf_mode && heat_map &&
+		    r.content_length >= 2) {
+			r.content[1] = shid->touch_signature_index >> 8;
+			r.content[0] = shid->touch_signature_index++;
+		}
+		spin_unlock_irqrestore(&shid->input_lock, flags);
+
+		/* The report ID is the last byte of the SPI HID body header. */
+		ret = hid_input_report(hid, HID_INPUT_REPORT, r.content - 1,
+				       r.content_length + 1, 1);
+
+		spin_lock_irqsave(&shid->input_lock, flags);
+		list_add_tail(&buf->node, &shid->free_reports);
+		if (hid != shid->hid)
+			continue;
+
+		if (buf->irq_time && shid->perf_mode && r.content_length >= 2 &&
+		    (heat_map || r.content_id == SPI_HID_HEARTBEAT_REPORT_ID)) {
+			latency = &shid->latencies[shid->latency_index];
+			latency->end_time = ktime_get_ns();
+			latency->report_id = r.content_id;
+			latency->signature = (r.content[1] << 8) | r.content[0];
+			latency->start_time = buf->irq_time;
+			shid->latency_index = (shid->latency_index + 1) %
+					      SPI_HID_MAX_LATENCIES;
+		}
+
+		if (ret == -ENODEV || ret == -EBUSY) {
+			dev_err_ratelimited(dev, "ignoring report --> %d\n", ret);
+		} else if (ret) {
+			dev_err_ratelimited(dev, "failed input report: %d\n", ret);
+			schedule_work(&shid->error_work);
+		}
 	}
-
-	if (!shid->hid) {
-		dev_err(dev, "discarding input report, no HID device!\n");
-		return 0;
-	}
-
-	spi_hid_input_report_prepare(buf, &r);
-
-	if (shid->perf_mode &&
-			(r.content_id == SPI_HID_RIGHT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID ||
-			r.content_id == SPI_HID_LEFT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID)) {
-		r.content[1] = shid->touch_signature_index >> 8;
-		r.content[0] = shid->touch_signature_index++;
-	}
-
-	ret = hid_input_report(shid->hid, HID_INPUT_REPORT,
-			r.content - 1,
-			r.content_length + 1, 1);
-
-	if (shid->perf_mode &&
-			(r.content_id == SPI_HID_HEARTBEAT_REPORT_ID ||
-			r.content_id == SPI_HID_RIGHT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID ||
-			r.content_id == SPI_HID_LEFT_SCREEN_TOUCH_HEAT_MAP_REPORT_ID)) {
-		shid->latencies[shid->latency_index].end_time = ktime_get_ns();
-		shid->latencies[shid->latency_index].report_id = r.content_id;
-		shid->latencies[shid->latency_index].signature = (r.content[1] << 8) | r.content[0];
-		shid->latencies[shid->latency_index].start_time = shid->interrupt_time_stamps[0];
-
-		shid->latency_index = (shid->latency_index + 1) % SPI_HID_MAX_LATENCIES;
-	}
-
-	if (ret == -ENODEV || ret == -EBUSY) {
-		dev_err(dev, "ignoring report --> %d\n", ret);
-		return 0;
-	}
-
-	return ret;
+	spin_unlock_irqrestore(&shid->input_lock, flags);
 }
 
 static int spi_hid_response_handler(struct spi_hid *shid,
@@ -772,8 +817,11 @@ static int spi_hid_process_input_report(struct spi_hid *shid,
 
 	switch (header.report_type) {
 	case SPI_HID_REPORT_TYPE_DATA:
-		ret = spi_hid_input_report_handler(shid, buf);
-		break;
+		if (body.content_length + SPI_HID_INPUT_BODY_LEN >
+		    header.report_length)
+			return -EMSGSIZE;
+		spi_hid_queue_report(shid, buf);
+		return 0;
 	case SPI_HID_REPORT_TYPE_RESET_RESP:
 		WRITE_ONCE(shid->descriptor_pending, false);
 		if (READ_ONCE(shid->ready))
@@ -844,6 +892,10 @@ static int spi_hid_bus_validate_header(struct spi_hid *shid, struct spi_hid_inpu
 		return -EINVAL;
 	}
 
+	/* The full-duplex buffers have SZ_8K bytes after read approval. */
+	if (header->report_length > SZ_8K)
+		return -EMSGSIZE;
+
 	if (shid->desc.max_input_length != 0 && header->report_length > shid->desc.max_input_length) {
 		dev_err(dev, "Report body of size %u larger than max expected of %u\n",
 				header->report_length, shid->desc.max_input_length);
@@ -897,6 +949,7 @@ static int spi_hid_create_device(struct spi_hid *shid)
 {
 	struct hid_device *hid;
 	struct device *dev = &shid->spi->dev;
+	unsigned long flags;
 	int ret;
 
 	hid = hid_allocate_device();
@@ -920,6 +973,7 @@ static int spi_hid_create_device(struct spi_hid *shid)
 			hid->vendor, hid->product);
 	strlcpy(hid->phys, dev_name(&shid->spi->dev), sizeof(hid->phys));
 
+	spin_lock_irqsave(&shid->input_lock, flags);
 	shid->hid = hid;
 	/*
 	 * The device descriptor has already been fetched at this point, so the
@@ -928,6 +982,7 @@ static int spi_hid_create_device(struct spi_hid *shid)
 	 * can issue get/set feature reports instead of getting -ENODEV.
 	 */
 	shid->ready = true;
+	spin_unlock_irqrestore(&shid->input_lock, flags);
 	sysfs_notify(&dev->kobj, NULL, "ready");
 	wake_up_all(&shid->ready_wait);
 
@@ -1006,10 +1061,7 @@ static void spi_hid_create_device_work(struct work_struct *work)
 				shid->logic_error_count++;
 				shid->logic_last_error = -ENOEXEC;
 			}
-			wait_event_timeout(shid->input_done_wait,
-					   !spi_hid_input_busy(shid),
-					   msecs_to_jiffies(500));
-			flush_work(&shid->irq_enable_work);
+			spi_hid_drain_input(shid);
 			shid->ready = false;
 			sysfs_notify(&dev->kobj, NULL, "ready");
 			wake_up_all(&shid->ready_wait);
@@ -1114,6 +1166,14 @@ static void spi_hid_refresh_device_work(struct work_struct *work)
 
 static void spi_hid_input_header_complete(void *_shid);
 
+static bool spi_hid_can_rearm_irq(struct spi_hid *shid)
+{
+	struct irq_chip *chip = irq_get_chip(shid->spi->irq);
+
+	/* SPI completion cannot sleep in an irqchip bus lock. */
+	return chip && !chip->irq_bus_lock && !chip->irq_bus_sync_unlock;
+}
+
 static void spi_hid_input_body_complete(void *_shid)
 {
 	struct spi_hid *shid = _shid;
@@ -1126,7 +1186,7 @@ static void spi_hid_input_body_complete(void *_shid)
 	spin_lock_irqsave(&shid->input_lock, flags);
 	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
 
-	if (!shid->powered) {
+	if (!shid->powered || shid->discard_input) {
 		spi_hid_finish_input_locked(shid, false);
 		goto out;
 	}
@@ -1154,8 +1214,8 @@ static void spi_hid_input_body_complete(void *_shid)
 		goto out;
 	}
 
-	spi_hid_populate_input_header(shid->input.header, &header);
-	buf = &shid->input;
+	spi_hid_populate_input_header(shid->input->header, &header);
+	buf = shid->input;
 	if (header.report_type == SPI_HID_REPORT_TYPE_COMMAND_RESP ||
 		header.report_type == SPI_HID_REPORT_TYPE_GET_FEATURE_RESP ||
 		header.report_type == SPI_HID_REPORT_TYPE_REPORT_DESC) {
@@ -1170,7 +1230,7 @@ static void spi_hid_input_body_complete(void *_shid)
 	}
 
 	if (--shid->input_transfer_pending) {
-		buf = &shid->input;
+		buf = shid->input;
 
 		// On interrupt, the old start value is stored at index 1. This replaces it back to 0 after the interrupt
 		shid->interrupt_time_stamps[0] = shid->interrupt_time_stamps[1];
@@ -1183,9 +1243,16 @@ static void spi_hid_input_body_complete(void *_shid)
 			spi_hid_finish_input_locked(shid, true);
 		}
 	} else {
+		/* Balance only the handler's mask, after both SPI stages. */
+		if (header.report_type == SPI_HID_REPORT_TYPE_DATA &&
+		    shid->irq_disabled_handler && spi_hid_can_rearm_irq(shid)) {
+			shid->irq_disabled_handler = false;
+			enable_irq(shid->spi->irq);
+		} else {
+			queue_work(system_highpri_wq, &shid->irq_enable_work);
+		}
 		shid->input_in_flight = false;
 		wake_up_all(&shid->input_done_wait);
-		queue_work(system_highpri_wq, &shid->irq_enable_work);
 	}
 
 out:
@@ -1202,7 +1269,7 @@ static void spi_hid_input_header_complete(void *_shid)
 	int ret = 0;
 
 	spin_lock_irqsave(&shid->input_lock, flags);
-	if (!shid->powered) {
+	if (!shid->powered || shid->discard_input) {
 		spi_hid_finish_input_locked(shid, false);
 		goto out;
 	}
@@ -1230,15 +1297,15 @@ static void spi_hid_input_header_complete(void *_shid)
 		goto out;
 	}
 
-	spi_hid_populate_input_header(shid->input.header, &header);
+	spi_hid_populate_input_header(shid->input->header, &header);
 
 	ret = spi_hid_bus_validate_header(shid, &header);
 	if (ret) {
 		dev_err(dev, "failed to validate header: %d\n", ret);
 		print_hex_dump(KERN_ERR, "spi_hid: header buffer: ",
 						DUMP_PREFIX_NONE, 16, 1,
-						shid->input.header,
-						sizeof(shid->input.header),
+						shid->input->header,
+						sizeof(shid->input->header),
 						false);
 		shid->bus_error_count++;
 		shid->bus_last_error = ret;
@@ -1246,13 +1313,13 @@ static void spi_hid_input_header_complete(void *_shid)
 		goto out;
 	}
 
-	buf = &shid->input;
+	buf = shid->input;
 	if (header.report_type == SPI_HID_REPORT_TYPE_COMMAND_RESP ||
 		header.report_type == SPI_HID_REPORT_TYPE_GET_FEATURE_RESP ||
 		header.report_type == SPI_HID_REPORT_TYPE_REPORT_DESC) {
 			buf = &shid->response;
-			memcpy(shid->response.header, shid->input.header,
-					sizeof(shid->input.header));
+			memcpy(shid->response.header, shid->input->header,
+			       sizeof(shid->input->header));
 	}
 
 	shid->input_stage = SPI_HID_INPUT_STAGE_BODY;
@@ -1277,10 +1344,11 @@ static int spi_hid_bus_input_report(struct spi_hid *shid)
 	if (shid->input_transfer_pending++)
 		return 0;
 
+	shid->discard_input = false;
 	shid->input_in_flight = true;
-	ret = spi_hid_input_async(shid, shid->input.header,
-			sizeof(shid->input.header),
-			spi_hid_input_header_complete);
+	ret = spi_hid_input_async(shid, shid->input->header,
+				  sizeof(shid->input->header),
+				  spi_hid_input_header_complete);
 	if (ret) {
 		dev_err(dev, "Failed to receive header: %d\n", ret);
 		return ret;
@@ -1324,7 +1392,6 @@ static int spi_hid_power_up(struct spi_hid *shid)
 	if (shid->powered)
 		return 0;
 
-	shid->input_transfer_pending = 0;
 	shid->powered = true;
 
 	ret = regulator_enable(shid->supply);
@@ -1476,7 +1543,7 @@ static int spi_hid_ll_open(struct hid_device *hid)
 	int ret;
 
 	mutex_lock(&shid->power_lock);
-	if (shid->hid != hid) {
+	if (shid->removing || shid->hid != hid) {
 		mutex_unlock(&shid->power_lock);
 		return -ENODEV;
 	}
@@ -1597,10 +1664,7 @@ static void spi_hid_ll_close(struct hid_device *hid)
 		shid->logic_last_error = -ENOEXEC;
 	}
 
-	wait_event_timeout(shid->input_done_wait,
-			   !spi_hid_input_busy(shid),
-			   msecs_to_jiffies(500));
-	flush_work(&shid->irq_enable_work);
+	spi_hid_drain_input(shid);
 
 	shid->ready = false;
 	sysfs_notify(&dev->kobj, NULL, "ready");
@@ -1643,6 +1707,10 @@ static int spi_hid_ll_parse(struct hid_device *hid)
 	int ret, len;
 
 	mutex_lock(&shid->lock);
+	if (shid->removing) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	len = spi_hid_report_descriptor_request(shid);
 	if (len < 0) {
@@ -1692,7 +1760,7 @@ static int spi_hid_ll_raw_request(struct hid_device *hid,
 	}
 
 	mutex_lock(&shid->lock);
-	if (!shid->ready || shid->hid != hid) {
+	if (shid->removing || !shid->ready || shid->hid != hid) {
 		mutex_unlock(&shid->lock);
 		pm_runtime_put_sync(&hid->dev);
 		return -ENODEV;
@@ -1764,7 +1832,7 @@ static int spi_hid_ll_output_report(struct hid_device *hid,
 	}
 
 	mutex_lock(&shid->lock);
-	if (!shid->ready || shid->hid != hid) {
+	if (shid->removing || !shid->ready || shid->hid != hid) {
 		dev_err(dev, "%s called in unready state\n", __func__);
 		ret = -ENODEV;
 		goto out;
@@ -1930,6 +1998,8 @@ static int spi_hid_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
 	struct spi_hid *shid;
+	struct spi_hid_input_buf *buf;
+	unsigned int i;
 	unsigned long irqflags;
 	int ret;
 	u32 val;
@@ -1955,6 +2025,19 @@ static int spi_hid_probe(struct spi_device *spi)
 	if (!shid->input_txrx || !shid->input_rx_buf) {
 		ret = -ENOMEM;
 		goto err0;
+	}
+	INIT_LIST_HEAD(&shid->free_reports);
+	INIT_LIST_HEAD(&shid->pending_reports);
+	for (i = 0; i < SPI_HID_INPUT_BUFFERS; i++) {
+		buf = devm_kzalloc(dev, sizeof(*buf), GFP_KERNEL);
+		if (!buf) {
+			ret = -ENOMEM;
+			goto err0;
+		}
+		if (!i)
+			shid->input = buf;
+		else
+			list_add_tail(&buf->node, &shid->free_reports);
 	}
 	spi_set_drvdata(spi, shid);
 
@@ -2041,6 +2124,7 @@ static int spi_hid_probe(struct spi_device *spi)
 	INIT_WORK(&shid->refresh_device_work, spi_hid_refresh_device_work);
 	INIT_WORK(&shid->error_work, spi_hid_error_work);
 	INIT_WORK(&shid->irq_enable_work, spi_hid_irq_enable_work);
+	INIT_WORK(&shid->report_work, spi_hid_report_work);
 
 	/* Match stock 4.14 power/reset sequencing before enabling IRQ */
 	ret = spi_hid_power_up(shid);
@@ -2107,11 +2191,26 @@ static int spi_hid_remove(struct spi_device *spi)
 	dev_info(dev, "%s\n", __func__);
 
 	pm_runtime_disable(dev);
+
+	/* Stop hidraw requests before cancelling their recovery work. */
+	mutex_lock(&shid->power_lock);
+	mutex_lock(&shid->lock);
+	shid->removing = true;
+	mutex_unlock(&shid->lock);
+	mutex_unlock(&shid->power_lock);
+
+	disable_irq(spi->irq);
+	wait_event(shid->input_done_wait, !spi_hid_input_busy(shid));
+	spi_hid_flush_input_work(shid);
+	cancel_work_sync(&shid->reset_work);
+	cancel_work_sync(&shid->create_device_work);
+	cancel_work_sync(&shid->refresh_device_work);
+	cancel_work_sync(&shid->error_work);
+	spi_hid_stop_hid(shid);
 	spi_hid_power_down(shid);
 	free_irq(spi->irq, shid);
 	shid->irq_enabled = false;
 	sysfs_remove_files(&dev->kobj, spi_hid_attributes);
-	spi_hid_stop_hid(shid);
 
 	return 0;
 }
@@ -2155,13 +2254,7 @@ static int spi_hid_enter_sleep(struct spi_hid *shid, bool system_suspend)
 		shid->irq_suspended = true;
 	}
 
-	if (!wait_event_timeout(shid->input_done_wait,
-				!spi_hid_input_busy(shid),
-				msecs_to_jiffies(500))) {
-		dev_warn(dev, "%s: timed out draining in-flight input\n",
-			 __func__);
-	}
-	flush_work(&shid->irq_enable_work);
+	spi_hid_drain_input(shid);
 	if (mode == 3) {
 		shid->ready = false;
 		sysfs_notify(&dev->kobj, NULL, "ready");

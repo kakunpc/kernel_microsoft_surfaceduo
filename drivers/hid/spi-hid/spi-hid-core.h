@@ -13,6 +13,7 @@
 #define SPI_HID_CORE_H
 
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/completion.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/spi/spi.h>
@@ -153,6 +154,8 @@ struct spi_hid_device_descriptor {
 };
 
 struct spi_hid_input_buf {
+	struct list_head node;
+	u64 irq_time;
 	__u8 header[SPI_HID_INPUT_HEADER_LEN];
 	__u8 body[SPI_HID_INPUT_BODY_LEN];
 	u8 content[SZ_8K];
@@ -209,8 +212,13 @@ struct spi_hid {
 
 	struct spi_hid_device_descriptor desc;
 	struct spi_hid_output_buf output;
-	struct spi_hid_input_buf input;
+	struct spi_hid_input_buf *input;
 	struct spi_hid_input_buf response;
+
+	/* input_lock protects the receive buffer and both report lists. */
+	struct list_head	free_reports;
+	struct list_head	pending_reports;
+	struct work_struct	report_work;
 
 	spinlock_t		input_lock;
 	wait_queue_head_t	input_done_wait;
@@ -220,6 +228,8 @@ struct spi_hid {
 	u32 input_transfer_pending;
 	u32 input_stage;
 	bool input_in_flight;
+	bool discard_input;
+	bool removing;
 	bool descriptor_pending;
 
 	u16 hid_desc_addr;
