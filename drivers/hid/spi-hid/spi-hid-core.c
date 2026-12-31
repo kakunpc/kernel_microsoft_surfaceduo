@@ -237,7 +237,7 @@ static void spi_hid_finish_input_locked(struct spi_hid *shid, bool schedule_err)
 	wake_up_all(&shid->input_done_wait);
 	if (schedule_err)
 		schedule_work(&shid->error_work);
-	schedule_work(&shid->irq_enable_work);
+	queue_work(system_highpri_wq, &shid->irq_enable_work);
 }
 
 static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
@@ -1185,7 +1185,7 @@ static void spi_hid_input_body_complete(void *_shid)
 	} else {
 		shid->input_in_flight = false;
 		wake_up_all(&shid->input_done_wait);
-		schedule_work(&shid->irq_enable_work);
+		queue_work(system_highpri_wq, &shid->irq_enable_work);
 	}
 
 out:
