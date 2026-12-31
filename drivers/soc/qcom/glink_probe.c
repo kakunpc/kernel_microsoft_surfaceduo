@@ -47,12 +47,16 @@ static int glink_probe_ssr_cb(struct notifier_block *this,
 			      unsigned long code, void *data)
 {
 	struct edge_info *einfo = container_of(this, struct edge_info, nb);
+	int ret;
 
 	GLINK_INFO("received %ld for %s\n", code, einfo->ssr_label);
 
 	switch (code) {
 	case SUBSYS_AFTER_POWERUP:
-		einfo->register_fn(einfo);
+		ret = einfo->register_fn(einfo);
+		if (ret)
+			GLINK_ERR(einfo->dev, "register failed for %s: %d\n",
+				  einfo->ssr_label, ret);
 		break;
 	case SUBSYS_AFTER_SHUTDOWN:
 		einfo->unregister_fn(einfo);
@@ -66,13 +70,14 @@ static int glink_probe_ssr_cb(struct notifier_block *this,
 
 static int glink_probe_smem_reg(struct edge_info *einfo)
 {
-	struct device *dev = einfo->dev;
+	struct qcom_glink *glink;
 
-	einfo->glink = qcom_glink_smem_register(dev, einfo->node);
-	if (IS_ERR_OR_NULL(einfo->glink)) {
-		GLINK_ERR(dev, "register failed for %s\n", einfo->ssr_label);
+	glink = qcom_glink_smem_register(einfo->dev, einfo->node);
+	if (IS_ERR_OR_NULL(glink)) {
 		einfo->glink = NULL;
+		return glink ? PTR_ERR(glink) : -ENODEV;
 	}
+	einfo->glink = glink;
 	GLINK_INFO("register successful for %s\n", einfo->ssr_label);
 
 	return 0;
