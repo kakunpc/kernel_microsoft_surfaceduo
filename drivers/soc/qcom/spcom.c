@@ -622,8 +622,13 @@ static int spcom_handle_create_channel_command(void *cmd_buf, int cmd_size)
 {
 	int ret = 0;
 	struct spcom_user_create_channel_command *cmd = cmd_buf;
+	struct spcom_user_create_channel_command legacy = { 0 };
 
-	if (cmd_size != sizeof(*cmd)) {
+	/* The 4.14 vendor ABI predates shareable channels. */
+	if (cmd_size == offsetof(typeof(*cmd), is_sharable)) {
+		memcpy(&legacy, cmd_buf, cmd_size);
+		cmd = &legacy;
+	} else if (cmd_size != sizeof(*cmd)) {
 		spcom_pr_err("cmd_size [%d] , expected [%d]\n",
 		       (int) cmd_size,  (int) sizeof(*cmd));
 		return -EINVAL;
@@ -655,6 +660,7 @@ static int spcom_handle_restart_sp_command(void *cmd_buf, int cmd_size)
 {
 	void *subsystem_get_retval = NULL;
 	struct spcom_user_restart_sp_command *cmd = cmd_buf;
+	struct spcom_user_restart_sp_command legacy = { 0 };
 
 	struct regulator *sp_vreg = NULL;
 	struct regulator *sp_gpio = NULL;
@@ -667,7 +673,11 @@ static int spcom_handle_restart_sp_command(void *cmd_buf, int cmd_size)
 		return -EINVAL;
 	}
 
-	if (cmd_size != sizeof(*cmd)) {
+	/* The 4.14 vendor ABI ends after arg. */
+	if (cmd_size == offsetof(typeof(*cmd), is_updated)) {
+		memcpy(&legacy, cmd_buf, cmd_size);
+		cmd = &legacy;
+	} else if (cmd_size != sizeof(*cmd)) {
 		spcom_pr_err("cmd_size [%d] , expected [%d]\n",
 				(int) cmd_size,  (int) sizeof(*cmd));
 		return -EINVAL;
