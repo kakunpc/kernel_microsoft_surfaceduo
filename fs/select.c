@@ -22,6 +22,7 @@
 #include <linux/export.h>
 #include <linux/slab.h>
 #include <linux/poll.h>
+#include <linux/spcom_compat.h>
 #include <linux/personality.h> /* for STICKY_TIMEOUTS */
 #include <linux/file.h>
 #include <linux/fdtable.h>
@@ -836,14 +837,14 @@ struct poll_list {
 
 /*
  * Fish for pollable events on the pollfd->fd file descriptor. We're only
- * interested in events matching the pollfd->events mask, and the result
- * matching that mask is both recorded in pollfd->revents and returned. The
- * pwait poll_table will be used by the fd-provided poll handler for waiting,
+ * interested in events matching the pollfd->events mask. Record the
+ * result in pollfd->revents and return whether this fd has events.
+ * The fd-provided poll handler uses the pwait poll_table for waiting
  * if pwait->_qproc is non-NULL.
  */
-static inline __poll_t do_pollfd(struct pollfd *pollfd, poll_table *pwait,
-				     bool *can_busy_poll,
-				     __poll_t busy_flag)
+static inline bool do_pollfd(struct pollfd *pollfd, poll_table *pwait,
+			     bool *can_busy_poll, __poll_t busy_flag,
+			     u64 *spcom_seq)
 {
 	int fd = pollfd->fd;
 	__poll_t mask = 0, filter;
@@ -858,6 +859,15 @@ static inline __poll_t do_pollfd(struct pollfd *pollfd, poll_table *pwait,
 
 	/* userland u16 ->events contains POLL... bitmap */
 	filter = demangle_poll(pollfd->events) | EPOLLERR | EPOLLHUP;
+	/* SPCOM's raw WAIT/READY bits alias POLL_BUSY_LOOP/POLLFREE. */
+	if (IS_BUILTIN(CONFIG_MSM_SPCOM) &&
+	    unlikely(spcom_needs_poll_compat(f.file, pollfd->events))) {
+		pwait->_key = filter;
+		pollfd->revents = spcom_poll_legacy(f.file, pwait,
+						    pollfd->events, spcom_seq);
+		fdput(f);
+		return pollfd->revents != 0;
+	}
 	pwait->_key = filter | busy_flag;
 	mask = vfs_poll(f.file, pwait);
 	if (mask & busy_flag)
@@ -868,7 +878,7 @@ static inline __poll_t do_pollfd(struct pollfd *pollfd, poll_table *pwait,
 out:
 	/* ... and so does ->revents */
 	pollfd->revents = mangle_poll(mask);
-	return mask;
+	return mask != 0;
 }
 
 static int do_poll(struct poll_list *list, struct poll_wqueues *wait,
@@ -880,6 +890,8 @@ static int do_poll(struct poll_list *list, struct poll_wqueues *wait,
 	u64 slack = 0;
 	__poll_t busy_flag = net_busy_loop_on() ? POLL_BUSY_LOOP : 0;
 	unsigned long busy_start = 0;
+	/* One snapshot across rescans, independent of other poll callers. */
+	u64 spcom_seq = 0;
 
 	/* Optimise the no-wait case */
 	if (end_time && !end_time->tv_sec && !end_time->tv_nsec) {
@@ -908,7 +920,7 @@ static int do_poll(struct poll_list *list, struct poll_wqueues *wait,
 				 * when we break out and return.
 				 */
 				if (do_pollfd(pfd, pt, &can_busy_loop,
-					      busy_flag)) {
+					      busy_flag, &spcom_seq)) {
 					count++;
 					pt->_qproc = NULL;
 					/* found something, stop busy polling */

@@ -61,7 +61,7 @@
 #include <linux/rpmsg.h>
 #include <linux/atomic.h>
 #include <linux/list.h>
-#include <uapi/linux/spcom.h>
+#include <linux/spcom_compat.h>
 #include <soc/qcom/subsystem_restart.h>
 #include <linux/ioctl.h>
 #include <linux/ipc_logging.h>
@@ -209,6 +209,7 @@ struct spcom_channel {
 	/* Events notification */
 	struct completion rx_done;
 	struct completion connect;
+	u64 connect_seq;
 
 	/**
 	 * Only one client or server per non-sharable channel       .
@@ -274,6 +275,7 @@ struct spcom_device {
 
 	struct completion rpmsg_state_change;
 	atomic_t rpmsg_dev_count;
+	u64 link_seq;
 	atomic_t remove_in_progress;
 
 	/* rx data path */
@@ -288,6 +290,11 @@ struct spcom_device {
 /* Device Driver State */
 static struct spcom_device *spcom_dev;
 static void *spcom_ipc_log_context;
+
+/* Poll waiters can outlive the platform device during unbind. */
+static DECLARE_WAIT_QUEUE_HEAD(spcom_poll_wait);
+static DEFINE_MUTEX(spcom_poll_lock);
+static atomic64_t spcom_poll_seq = ATOMIC64_INIT(1);
 
 /* static functions declaration */
 static int spcom_create_channel_chardev(const char *name, bool is_sharable);
@@ -1988,8 +1995,76 @@ static long spcom_device_ioctl(struct file *file,
 	return ret;
 }
 
+/*
+ * Stock 4.14 clients query the current state or wait for the next event.
+ * In particular, a 0xc002 SSR wait must report READY even on link down.
+ * Keep the ioctl completions independent of poll waiters and rescans.
+ */
+u16 spcom_poll_legacy(struct file *file, poll_table *wait, u16 events,
+		      u64 *start)
+{
+	struct spcom_channel *ch = file->private_data;
+	u16 request = events & ~(SPCOM_POLL_WAIT_FLAG | SPCOM_POLL_READY_FLAG |
+				 POLLERR | POLLHUP | POLLNVAL);
+	u16 result = POLLERR;
+	u64 seq;
+	bool active;
+
+	if (!(events & SPCOM_POLL_WAIT_FLAG))
+		start = NULL;
+	if (start && !*start)
+		*start = atomic64_read(&spcom_poll_seq);
+
+	poll_wait(file, &spcom_poll_wait, wait);
+	mutex_lock(&spcom_poll_lock);
+	if (!spcom_dev || atomic_read(&spcom_dev->remove_in_progress)) {
+		result = POLLHUP;
+		goto out;
+	}
+
+	switch (request) {
+	case SPCOM_POLL_LINK_STATE:
+		/* The control and sp_ssr files have no channel. */
+		active = atomic_read(&spcom_dev->rpmsg_dev_count) > 0;
+		seq = spcom_dev->link_seq;
+		break;
+	case SPCOM_POLL_CH_CONNECT:
+		if (!ch || ch < spcom_dev->channels ||
+		    ch >= spcom_dev->channels + SPCOM_MAX_CHANNELS)
+			goto out;
+		active = !!ch->rpdev;
+		seq = ch->connect_seq;
+		break;
+	default:
+		goto out;
+	}
+
+	result = 0;
+	if (!start || seq > *start) {
+		result = events & SPCOM_POLL_READY_FLAG;
+		if (active)
+			result |= request;
+	}
+out:
+	mutex_unlock(&spcom_poll_lock);
+	return result;
+}
+
+static __poll_t spcom_device_poll(struct file *file, poll_table *wait)
+{
+	u16 events = mangle_poll(poll_requested_events(wait));
+
+	/* Preserve the old VFS default for unrelated readiness requests. */
+	events &= ~(POLLERR | POLLHUP | POLLNVAL);
+	if (events != SPCOM_POLL_LINK_STATE && events != SPCOM_POLL_CH_CONNECT)
+		return DEFAULT_POLLMASK;
+
+	return demangle_poll(spcom_poll_legacy(file, wait, events, NULL));
+}
+
 /* file operation supported from user space */
-static const struct file_operations fops = {
+const struct file_operations spcom_fops = {
+	.poll = spcom_device_poll,
 	.read = spcom_device_read,
 	.write = spcom_device_write,
 	.open = spcom_device_open,
@@ -2064,7 +2139,7 @@ static int spcom_create_channel_chardev(const char *name, bool is_sharable)
 		goto exit_free_cdev;
 	}
 
-	cdev_init(cdev, &fops);
+	cdev_init(cdev, &spcom_fops);
 	cdev->owner = THIS_MODULE;
 
 	ret = cdev_add(cdev, devt, 1);
@@ -2163,7 +2238,7 @@ static int spcom_register_chardev(void)
 		goto exit_destroy_class;
 	}
 
-	cdev_init(&spcom_dev->cdev, &fops);
+	cdev_init(&spcom_dev->cdev, &spcom_fops);
 	spcom_dev->cdev.owner = THIS_MODULE;
 
 	ret = cdev_add(&spcom_dev->cdev,
@@ -2363,8 +2438,34 @@ static int spcom_rpdev_cb(struct rpmsg_device *rpdev,
 	return 0;
 }
 
+/*
+ * Called with ch->lock held. Publish state and its event number together
+ * so a poll rescan can distinguish a real transition from an unrelated wake.
+ */
+static bool spcom_set_rpdev(struct spcom_channel *ch, struct rpmsg_device *rpdev)
+{
+	bool link_changed;
+	u64 seq;
+
+	mutex_lock(&spcom_poll_lock);
+	ch->rpdev = rpdev;
+	seq = atomic64_inc_return(&spcom_poll_seq);
+	if (rpdev) {
+		ch->connect_seq = seq;
+		link_changed = atomic_inc_return(&spcom_dev->rpmsg_dev_count) == 1;
+	} else {
+		link_changed = atomic_dec_and_test(&spcom_dev->rpmsg_dev_count);
+	}
+	if (link_changed)
+		spcom_dev->link_seq = seq;
+	mutex_unlock(&spcom_poll_lock);
+
+	return link_changed;
+}
+
 static int spcom_rpdev_probe(struct rpmsg_device *rpdev)
 {
+	bool link_changed;
 	const char *name;
 	struct spcom_channel *ch;
 
@@ -2388,26 +2489,26 @@ static int spcom_rpdev_probe(struct rpmsg_device *rpdev)
 		return -ENODEV;
 	}
 	mutex_lock(&ch->lock);
-	ch->rpdev = rpdev;
 	ch->rpmsg_abort = false;
 	ch->txn_id = INITIAL_TXN_ID;
+	dev_set_drvdata(&rpdev->dev, ch);
+	link_changed = spcom_set_rpdev(ch, rpdev);
 	complete_all(&ch->connect);
 	mutex_unlock(&ch->lock);
 
-	dev_set_drvdata(&rpdev->dev, ch);
-
 	/* used to evaluate underlying transport link up/down */
-	atomic_inc(&spcom_dev->rpmsg_dev_count);
-	if (atomic_read(&spcom_dev->rpmsg_dev_count) == 1) {
+	if (link_changed) {
 		spcom_pr_info("Signal link up\n");
 		complete_all(&spcom_dev->rpmsg_state_change);
 	}
+	wake_up_interruptible_all(&spcom_poll_wait);
 
 	return 0;
 }
 
 static void spcom_rpdev_remove(struct rpmsg_device *rpdev)
 {
+	bool link_changed;
 	struct spcom_channel *ch;
 	int i;
 
@@ -2437,17 +2538,18 @@ static void spcom_rpdev_remove(struct rpmsg_device *rpdev)
 		}
 	}
 
-	ch->rpdev = NULL;
+	link_changed = spcom_set_rpdev(ch, NULL);
 	ch->rpmsg_abort = true;
 	ch->txn_id = 0;
 	complete_all(&ch->rx_done);
 	mutex_unlock(&ch->lock);
 
 	/* used to evaluate underlying transport link up/down */
-	if (atomic_dec_and_test(&spcom_dev->rpmsg_dev_count)) {
+	if (link_changed) {
 		spcom_pr_err("Signal link down\n");
 		complete_all(&spcom_dev->rpmsg_state_change);
 	}
+	wake_up_interruptible_all(&spcom_poll_wait);
 }
 
 /* register rpmsg driver to match with channel ch_name */
@@ -2521,6 +2623,15 @@ static int spcom_unregister_rpmsg_drv(struct spcom_channel *ch)
 	return 0;
 }
 
+static void spcom_free_device(void)
+{
+	mutex_lock(&spcom_poll_lock);
+	kfree(spcom_dev);
+	spcom_dev = NULL;
+	mutex_unlock(&spcom_poll_lock);
+	wake_up_interruptible_all(&spcom_poll_wait);
+}
+
 static int spcom_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -2542,6 +2653,7 @@ static int spcom_probe(struct platform_device *pdev)
 	if (dev == NULL)
 		return -ENOMEM;
 
+	mutex_lock(&spcom_poll_lock);
 	spcom_dev = dev;
 	spcom_dev->pdev = pdev;
 	/* start counting exposed channel char devices from 1 */
@@ -2550,6 +2662,7 @@ static int spcom_probe(struct platform_device *pdev)
 	init_completion(&spcom_dev->rpmsg_state_change);
 	atomic_set(&spcom_dev->rpmsg_dev_count, 0);
 	atomic_set(&spcom_dev->remove_in_progress, 0);
+	mutex_unlock(&spcom_poll_lock);
 
 	INIT_LIST_HEAD(&spcom_dev->rx_list_head);
 	spin_lock_init(&spcom_dev->rx_lock);
@@ -2595,8 +2708,7 @@ fail_reg_chardev:
 	pr_err("failed to init driver\n");
 	spcom_unregister_chrdev();
 fail_while_chardev_reg:
-	kfree(dev);
-	spcom_dev = NULL;
+	spcom_free_device();
 
 	return -ENODEV;
 }
@@ -2611,6 +2723,7 @@ static int spcom_remove(struct platform_device *pdev)
 	int i;
 
 	atomic_inc(&spcom_dev->remove_in_progress);
+	wake_up_interruptible_all(&spcom_poll_wait);
 
 	/* trigger SSR to release all connected channels */
 	subsystem_get_retval = subsystem_get("spss");
@@ -2672,8 +2785,7 @@ static int spcom_remove(struct platform_device *pdev)
 		ipc_log_context_destroy(spcom_ipc_log_context);
 
 	// free global device struct
-	kfree(spcom_dev);
-	spcom_dev = NULL;
+	spcom_free_device();
 	pr_debug("successfully released all module resources\n");
 
 	return 0;
