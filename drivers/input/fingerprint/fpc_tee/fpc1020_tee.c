@@ -35,10 +35,14 @@
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
+#ifdef CONFIG_MACH_XIAOMI
 #include <linux/fb.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_notifier.h>
+#endif
 
 #define FPC_SCREEN_HOLD_TIME 2000
 #define FPC_TTW_HOLD_TIME 2000
@@ -109,6 +113,7 @@ struct fpc1020_data {
 	int rst_gpio;
 	struct mutex lock; /* To set/get exported values in sysfs */
 	bool prepared;
+	bool surface;
 	atomic_t wakeup_enabled; /* Used both in ISR and non-ISR */
 	int irqf;
 	struct notifier_block fb_notifier;
@@ -481,20 +486,18 @@ static ssize_t wakeup_enable_set(struct device *dev,
 				 size_t count)
 {
 	struct fpc1020_data *fpc1020 = dev_get_drvdata(dev);
-	ssize_t ret = count;
 
-	mutex_lock(&fpc1020->lock);
-	/*
-	if (!strncmp(buf, "enable", strlen("enable")))
+	if (!fpc1020->surface)
+		return count;
+
+	if (sysfs_streq(buf, "enable"))
 		atomic_set(&fpc1020->wakeup_enabled, 1);
-	else if (!strncmp(buf, "disable", strlen("disable")))
+	else if (sysfs_streq(buf, "disable"))
 		atomic_set(&fpc1020->wakeup_enabled, 0);
 	else
-		ret = -EINVAL;
-	*/
-	mutex_unlock(&fpc1020->lock);
+		return -EINVAL;
 
-	return ret;
+	return count;
 }
 static DEVICE_ATTR(wakeup_enable, S_IWUSR, NULL, wakeup_enable_set);
 
@@ -626,7 +629,10 @@ static irqreturn_t fpc1020_irq_handler(int irq, void *handle)
 	dev_dbg(fpc1020->dev, "%s\n", __func__);
 
 	if (atomic_read(&fpc1020->wakeup_enabled)) {
-		__pm_wakeup_event(fpc1020->ttw_wl, FPC_TTW_HOLD_TIME);
+		if (fpc1020->surface)
+			pm_wakeup_event(fpc1020->dev, FPC_TTW_HOLD_TIME);
+		else
+			__pm_wakeup_event(fpc1020->ttw_wl, FPC_TTW_HOLD_TIME);
 	}
 
 	sysfs_notify(&fpc1020->dev->kobj, NULL, dev_attr_irq.attr.name);
@@ -662,6 +668,103 @@ static int fpc1020_request_named_gpio(struct fpc1020_data *fpc1020,
 	return 0;
 }
 
+/*
+ * The Surface Duo overlay supplies an always-on VIO rail. Its vendor init
+ * grants the HAL access to just these three attributes.
+ * Keep GPIOs and the IRQ for the lifetime of the binding, as on 4.14.
+ */
+static struct attribute *surface_attrs[] = {
+	&dev_attr_irq.attr,
+	&dev_attr_hw_reset.attr,
+	&dev_attr_wakeup_enable.attr,
+	NULL,
+};
+
+static const struct attribute_group surface_group = {
+	.attrs = surface_attrs,
+};
+
+static void fpc1020_clear_wake_irq(void *data)
+{
+	struct device *dev = data;
+
+	dev_pm_clear_wake_irq(dev);
+	device_init_wakeup(dev, false);
+}
+
+static int fpc1020_surface_probe(struct fpc1020_data *fpc1020)
+{
+	struct device *dev = fpc1020->dev;
+	struct pinctrl_state *state;
+	int irq, rc;
+
+	fpc1020->surface = true;
+	mutex_init(&fpc1020->lock);
+	atomic_set(&fpc1020->wakeup_enabled, 0);
+
+	rc = fpc1020_request_named_gpio(fpc1020, "fpc,gpio_irq",
+					&fpc1020->irq_gpio);
+	if (rc)
+		return rc;
+	rc = fpc1020_request_named_gpio(fpc1020, "fpc,gpio_rst",
+					&fpc1020->rst_gpio);
+	if (rc)
+		return rc;
+
+	rc = select_pin_ctl(fpc1020, "fpc1020_reset_reset");
+	if (rc)
+		return rc;
+	state = pinctrl_lookup_state(fpc1020->fingerprint_pinctrl,
+				     "fpc1020_irq_active");
+	if (IS_ERR(state)) {
+		dev_err(dev, "cannot find fpc1020_irq_active\n");
+		return PTR_ERR(state);
+	}
+	rc = pinctrl_select_state(fpc1020->fingerprint_pinctrl, state);
+	if (rc)
+		return rc;
+
+	irq = gpio_to_irq(fpc1020->irq_gpio);
+	if (irq < 0)
+		return irq;
+	rc = devm_request_threaded_irq(dev, irq, NULL, fpc1020_irq_handler,
+				       IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+				       dev_name(dev), fpc1020);
+	if (rc) {
+		dev_err(dev, "could not request irq %d: %d\n", irq, rc);
+		return rc;
+	}
+
+	if (of_property_read_bool(dev->of_node, "fpc,enable-wakeup")) {
+		rc = device_init_wakeup(dev, true);
+		if (rc) {
+			if (rc != -EEXIST)
+				device_set_wakeup_capable(dev, false);
+			return rc;
+		}
+		rc = dev_pm_set_wake_irq(dev, irq);
+		if (rc) {
+			device_init_wakeup(dev, false);
+			return rc;
+		}
+		rc = devm_add_action_or_reset(dev, fpc1020_clear_wake_irq, dev);
+		if (rc)
+			return rc;
+	}
+
+	rc = hw_reset(fpc1020);
+	if (rc)
+		return rc;
+
+	rc = devm_device_add_group(dev, &surface_group);
+	if (rc)
+		return rc;
+
+	dev_info(dev, "Surface Duo FPC ready, irq %d\n", irq);
+	return 0;
+}
+
+#ifdef CONFIG_MACH_XIAOMI
 static int fpc_fb_notif_callback(struct notifier_block *nb, unsigned long val,
 				 void *data)
 {
@@ -710,6 +813,7 @@ static int fpc_fb_notif_callback(struct notifier_block *nb, unsigned long val,
 static struct notifier_block fpc_notif_block = {
 	.notifier_call = fpc_fb_notif_callback,
 };
+#endif
 
 static int fpc1020_probe(struct platform_device *pdev)
 {
@@ -763,6 +867,9 @@ static int fpc1020_probe(struct platform_device *pdev)
 		fpc1020->pinctrl_state[i] = state;
 	}
 
+	if (IS_ENABLED(CONFIG_SURFACE_FIRMWARE) && of_node_name_eq(np, "fpc1020"))
+		return fpc1020_surface_probe(fpc1020);
+
 	atomic_set(&fpc1020->wakeup_enabled, 1);
 
 	fpc1020->irqf = IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_SUSPEND;
@@ -790,8 +897,10 @@ static int fpc1020_probe(struct platform_device *pdev)
 
 	fpc1020->fb_black = false;
 	fpc1020->wait_finger_down = false;
+#ifdef CONFIG_MACH_XIAOMI
 	fpc1020->fb_notifier = fpc_notif_block;
 	drm_register_client(&fpc1020->fb_notifier);
+#endif
 
 	dev_info(dev, "%s: ok\n", __func__);
 
@@ -803,7 +912,12 @@ static int fpc1020_remove(struct platform_device *pdev)
 {
 	struct fpc1020_data *fpc1020 = platform_get_drvdata(pdev);
 
+	if (fpc1020->surface)
+		return 0;
+
+#ifdef CONFIG_MACH_XIAOMI
 	drm_unregister_client(&fpc1020->fb_notifier);
+#endif
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
 	mutex_destroy(&fpc1020->lock);
 	wakeup_source_unregister(fpc1020->ttw_wl);
