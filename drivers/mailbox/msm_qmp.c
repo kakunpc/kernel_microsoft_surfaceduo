@@ -946,15 +946,20 @@ static int qmp_edge_init(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	mdev->mbox_client.dev = &pdev->dev;
-	mdev->mbox_client.knows_txdone = true;
-	mdev->mbox_chan = mbox_request_channel(&mdev->mbox_client, 0);
-	if (IS_ERR(mdev->mbox_chan)) {
-		if (PTR_ERR(mdev->mbox_chan) != -ENODEV)
-			return PTR_ERR(mdev->mbox_chan);
+	/* Register-backed edges omit mboxes and use irq-reg-base. */
+	if (of_property_present(node, "mboxes")) {
+		mdev->mbox_client.dev = &pdev->dev;
+		mdev->mbox_client.knows_txdone = true;
+		mdev->mbox_chan = mbox_request_channel(&mdev->mbox_client, 0);
+		if (IS_ERR(mdev->mbox_chan)) {
+			if (PTR_ERR(mdev->mbox_chan) != -ENODEV)
+				return PTR_ERR(mdev->mbox_chan);
 
-		mdev->mbox_chan = NULL;
+			mdev->mbox_chan = NULL;
+		}
+	}
 
+	if (!mdev->mbox_chan) {
 		rc = qmp_parse_ipc(pdev);
 		if (rc)
 			return rc;
