@@ -704,6 +704,10 @@ static int spcom_handle_restart_sp_command(void *cmd_buf, int cmd_size)
 				goto disable_pmic_vote;
 			}
 			spcom_pr_info("restart - spss started.\n");
+		} else {
+			ret = PTR_ERR(subsystem_get_retval) ?: -ENODEV;
+			spcom_pr_err("SPSS powerup failed: %d\n", ret);
+			goto disable_pmic_vote;
 		}
 	}
 	spcom_pr_dbg("restart - PIL FW loading process is complete\n");
